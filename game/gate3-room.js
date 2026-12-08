@@ -1,25 +1,15 @@
 (() => {
-  const CHANNEL = 'g999-gate3-v1';
   const stage = document.getElementById('node-stage');
   const screen = document.getElementById('screen-node');
-  const targetOrigin = location.origin === 'null' ? '*' : location.origin;
   const validViews = ['hub', 'west', 'north', 'east', 'south'];
-  let frame = null;
+  let mount = null;
   let status = null;
   let ready = false;
   let failed = false;
   let enabled = false;
   let view = 'hub';
   let interactive = false;
-  let settled = false;
-  let watchdog = null;
-  let positions = {};
-
-  function send(immediate = false) {
-    if (!frame || !ready) return;
-    frame.contentWindow.postMessage({ channel: CHANNEL, type: 'state', view, immediate,
-      active: enabled && screen.classList.contains('active') && !document.hidden && !failed }, targetOrigin);
-  }
+  let rafId = null;
 
   function restoreMarkers() {
     stage.querySelectorAll('[data-gate3-anchor]').forEach(el => {
@@ -35,38 +25,26 @@
   function fail() {
     if (failed) return;
     failed = true;
-    clearTimeout(watchdog);
     if (enabled) stage.dataset.gate3 = 'fallback';
-    if (frame) frame.hidden = true;
+    if (mount) mount.hidden = true;
     if (status) { status.textContent = '3D 场景暂不可用，已切回调查视图。'; status.hidden = !enabled; }
     restoreMarkers();
-    send();
   }
 
-  function ensureFrame() {
-    if (frame) return;
-    status = document.createElement('div');
-    status.className = 'gate3-status';
-    status.setAttribute('role', 'status');
-    status.textContent = '正在载入黑暗房…';
-    frame = document.createElement('iframe');
-    frame.id = 'gate3-model';
-    frame.title = '闸3黑暗房三维调查场景';
-    frame.tabIndex = -1;
-    frame.setAttribute('aria-hidden', 'true');
-    frame.src = 'models/gate3-diorama/index.html?embedded=1&v=20261127-gate3-1';
-    frame.addEventListener('error', fail);
-    stage.prepend(frame);
-    stage.append(status);
-    watchdog = setTimeout(() => { if (!ready) fail(); }, 30000);
+  function sync() {
+    if (!ready || failed || !window.Gate3Room3D) return;
+    window.Gate3Room3D.setActive(enabled && screen.classList.contains('active') && !document.hidden);
   }
 
   function updateMarkers() {
     if (!enabled || failed) return;
+    const R = window.Gate3Room3D;
+    const pos = ready && R ? R.positions : {};
+    const isSettled = !!(ready && R && R.settled);
     stage.querySelectorAll('[data-gate3-anchor]').forEach(el => {
       el.classList.add('gate3-marker');
-      const point = positions[el.dataset.gate3Anchor];
-      const visible = ready && settled && point?.visible && Number.isFinite(point.x) && Number.isFinite(point.y);
+      const point = pos[el.dataset.gate3Anchor];
+      const visible = isSettled && point?.visible && Number.isFinite(point.x) && Number.isFinite(point.y);
       el.dataset.positioned = visible ? 'true' : 'false';
       el.setAttribute('aria-hidden', visible ? 'false' : 'true');
       el.tabIndex = visible && interactive ? 0 : -1;
@@ -77,31 +55,66 @@
     });
   }
 
+  function loop() {
+    if (rafId) return;
+    const step = () => {
+      rafId = null;
+      if (!enabled || failed) return;
+      updateMarkers();
+      rafId = requestAnimationFrame(step);
+    };
+    rafId = requestAnimationFrame(step);
+  }
+
+  function ensureMount() {
+    if (mount) return;
+    status = document.createElement('div');
+    status.className = 'gate3-status';
+    status.setAttribute('role', 'status');
+    status.textContent = '正在载入黑暗房…';
+    mount = document.createElement('div');
+    mount.id = 'gate3-model';
+    stage.prepend(mount);
+    stage.append(status);
+    import('./gate3-room3d.js').then(() => {
+      const ok = window.Gate3Room3D && window.Gate3Room3D.init(mount);
+      if (!ok) { fail(); return; }
+      ready = true;
+      if (enabled) {
+        stage.dataset.gate3 = 'ready';
+        status.hidden = true;
+        window.Gate3Room3D.setView(view, true);
+        sync();
+        loop();
+      }
+    }).catch(() => fail());
+  }
+
   function setRoom(id, initialView = 'hub') {
     enabled = id === 'e_dark';
     if (!enabled) {
       delete stage.dataset.gate3;
-      if (frame) frame.hidden = true;
+      if (mount) mount.hidden = true;
       if (status) status.hidden = true;
-      send();
+      sync();
       return;
     }
     view = validViews.includes(initialView) ? initialView : 'hub';
-    positions = {};
-    settled = false;
-    ensureFrame();
+    ensureMount();
     stage.dataset.gate3 = failed ? 'fallback' : ready ? 'ready' : 'loading';
-    frame.hidden = failed;
-    status.hidden = ready && !failed;
-    send(true);
+    if (mount) mount.hidden = failed;
+    if (status) status.hidden = ready && !failed;
+    if (ready) {
+      window.Gate3Room3D.setView(view, true);
+      loop();
+    }
+    sync();
   }
 
   function setView(next) {
     if (!enabled || !validViews.includes(next)) return;
-    if (view !== next) { positions = {}; settled = false; }
     view = next;
-    updateMarkers();
-    send();
+    if (ready) window.Gate3Room3D.setView(next);
   }
 
   function bind(el, anchor) {
@@ -130,28 +143,7 @@
     else updateMarkers();
   }
 
-  window.addEventListener('message', event => {
-    if (!frame || event.source !== frame.contentWindow || event.origin !== location.origin) return;
-    const message = event.data;
-    if (!message || message.channel !== CHANNEL) return;
-    if (message.type === 'error') { fail(); return; }
-    if (failed) return;
-    if (message.type === 'ready') {
-      ready = true;
-      clearTimeout(watchdog);
-      if (enabled) stage.dataset.gate3 = 'ready';
-      status.hidden = true;
-      send(true);
-    } else if (message.type === 'anchors' && message.view === view) {
-      positions = message.positions || {};
-      settled = message.settled === true;
-      updateMarkers();
-    } else if (message.type === 'moving' && message.view === view) {
-      settled = false;
-      updateMarkers();
-    }
-  });
-  new MutationObserver(() => send()).observe(screen, { attributes: true, attributeFilter: ['class'] });
-  document.addEventListener('visibilitychange', () => send());
+  new MutationObserver(() => sync()).observe(screen, { attributes: true, attributeFilter: ['class'] });
+  document.addEventListener('visibilitychange', () => sync());
   window.Gate3Room = { setRoom, setView, bind, setInteractive };
 })();

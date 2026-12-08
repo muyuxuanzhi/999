@@ -23,15 +23,17 @@ def finish(page):
     raise AssertionError('Dialogue failed to finish')
 
 
-def frame(page, gate=3):
-    return page.locator(f'#gate{gate}-model').element_handle().content_frame()
-
-
 def wait_view(page, view):
-    f = frame(page)
-    f.wait_for_function('(view) => window.__SCENE_DIAGNOSTICS__?.ready && window.__SCENE_DIAGNOSTICS__.active && window.__SCENE_DIAGNOSTICS__.view === view && window.__SCENE_DIAGNOSTICS__.settled', arg=view, timeout=60000)
+    # 闸3已改为直接内嵌（无 iframe），诊断信息直接挂在主页面 window.Gate3Room3D 上
+    page.wait_for_function(
+        '(view) => window.Gate3Room3D?.ready && window.Gate3Room3D.active && window.Gate3Room3D.settled && window.Gate3Room3D.view === view',
+        arg=view, timeout=60000)
     page.wait_for_timeout(180)
-    return f.evaluate('JSON.parse(JSON.stringify(window.__SCENE_DIAGNOSTICS__))')
+    return page.evaluate('''() => ({
+        ready: window.Gate3Room3D.ready, active: window.Gate3Room3D.active,
+        settled: window.Gate3Room3D.settled, view: window.Gate3Room3D.view,
+        camera: window.Gate3Room3D.camera, frames: window.Gate3Room3D.frames,
+    })''')
 
 
 def marker(page, name):
@@ -129,10 +131,9 @@ with sync_playwright() as p:
     verify_markers(page)
     page.locator('#btn-node-flow').click()
     page.wait_for_timeout(400)
-    f = frame(page)
-    count = f.evaluate('window.__SCENE_DIAGNOSTICS__.frames')
+    paused = page.evaluate('window.Gate3Room3D.frames')
     page.wait_for_timeout(300)
-    assert f.evaluate('window.__SCENE_DIAGNOSTICS__.frames') == count
+    assert page.evaluate('window.Gate3Room3D.frames') == paused
     page.evaluate('Flow.enterNode("e_dark")')
     finish(page)
     wait_view(page, 'hub')
@@ -164,24 +165,26 @@ with sync_playwright() as p:
     page.locator('#node-dialogue').click()
     page.wait_for_timeout(300)
     assert page.locator('#node-stage').get_attribute('data-gate3') is None
-    assert not f.evaluate('window.__SCENE_DIAGNOSTICS__.active')
+    assert not page.evaluate('window.Gate3Room3D.active')
     page.evaluate('Flow.enterNode("e_server")')
     finish(page)
-    frame(page, 2).wait_for_function('window.__SCENE_DIAGNOSTICS__?.ready')
+    page.wait_for_function('window.Gate2Room3D?.ready')
     assert page.locator('#node-stage').get_attribute('data-gate2') == 'ready'
     assert page.locator('#node-stage').get_attribute('data-gate3') is None
-    assert not f.evaluate('window.__SCENE_DIAGNOSTICS__.active')
+    assert not page.evaluate('window.Gate3Room3D.active')
     page.evaluate('Flow.enterNode("e_dark")')
     finish(page)
     wait_view(page, 'hub')
-    assert not frame(page, 2).evaluate('window.__SCENE_DIAGNOSTICS__.active')
+    assert not page.evaluate('window.Gate2Room3D.active')
     page.emulate_media(reduced_motion='reduce')
     page.locator('.np-view-nav-right').click()
     wait_view(page, 'east')
     assert not errors, errors
 
     fallback = ctx.new_page()
-    fallback.add_init_script("if(location.pathname.includes('/gate3-diorama/')) HTMLCanvasElement.prototype.getContext = () => null;")
+    # 闸1/闸2/闸3 均已改为在主页面直接内嵌 3D（不再有子 iframe），
+    # 因此只在顶层 frame 模拟 WebGL 不可用即可。
+    fallback.add_init_script("if (window.top === window.self) { HTMLCanvasElement.prototype.getContext = () => null; }")
     fallback.goto(args.url, wait_until='domcontentloaded')
     fallback.wait_for_function('!!window.Flow')
     fallback.evaluate('Flow.enterNode("e_dark")')
